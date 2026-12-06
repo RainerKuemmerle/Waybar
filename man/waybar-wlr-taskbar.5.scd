@@ -18,6 +18,16 @@ Addressed by *wlr/taskbar*
 	default: false ++
 	If set to false applications on the waybar's current output will be shown. Otherwise, all applications are shown.
 
+*group-by-workspace*: ++
+	typeof: bool ++
+	default: false ++
+	When true under labwc, task buttons are arranged in separate CSS-styleable
+	boxes in the workspace order reported by labwc IPC. This requires
+	*LABWC_IPC_SOCK*. If the socket is unavailable, the taskbar falls back to
+	its normal flat layout. No workspace label is rendered. App-ID sorting
+	applies within each workspace, and drag-and-drop reordering is limited to
+	tasks in the same workspace.
+
 *bar-css-states*: ++
 	typeof: bool ++
 	default: false ++
@@ -195,6 +205,12 @@ Invalid expressions (e.g., mismatched parentheses) are skipped.
 
 - *#taskbar*
 - *#taskbar.empty*
+- *#taskbar.grouped*
+- *#taskbar box#taskbar-workspace*
+- *#taskbar box#taskbar-workspace.workspace-group*
+- *#taskbar box#taskbar-workspace.workspace-group.workspace-1*
+- *#taskbar box#taskbar-workspace.workspace-group.active*
+- *#taskbar box#taskbar-workspace.workspace-group.empty*
 - *#taskbar button*
 - *#taskbar button.maximized*
 - *#taskbar button.minimized*
@@ -215,11 +231,16 @@ The active, minimized classes describe the active application. The maximized
 and fullscreen classes are set if any non-minimized application known to belong
 to the active workspace has that state.
 
-Workspace membership is learned when an application is activated and requires
-the compositor to support *ext-workspace-v1*. Before an application has been
-activated during the current Waybar session, its workspace may be unknown. On
-compositors without *ext-workspace-v1*, these classes fall back to the active
-application's state.
+Workspace membership is learned from labwc IPC when *group-by-workspace* is
+enabled and *ext-workspace-v1* is available. Without this mode, membership is
+learned when an application is activated and requires the compositor to support
+*ext-workspace-v1*. Before an application has been activated during the current
+Waybar session, its workspace may be unknown. On compositors without
+*ext-workspace-v1*, these classes fall back to the active application's state.
+
+IPC-to-toplevel matching uses app ID and title because these protocols do not
+share a stable window identifier. A window that cannot be matched is placed in
+the active workspace group. Sticky windows remain in their recorded workspace.
 
 For example:
 

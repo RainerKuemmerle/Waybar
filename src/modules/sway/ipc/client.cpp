@@ -42,11 +42,10 @@ void sendAll(int fd, const char* data, size_t size, const char* what) {
 
 }  // namespace
 
-Ipc::Ipc() {
-  socketPath_ = getSocketPath();
-  fd_ = util::ScopedFd(open(socketPath_));
-  fd_event_ = util::ScopedFd(open(socketPath_));
-}
+Ipc::Ipc() : Ipc(getSocketPath()) {}
+
+Ipc::Ipc(std::string socketPath)
+    : socketPath_(std::move(socketPath)), fd_(open(socketPath_)), fd_event_(open(socketPath_)) {}
 
 Ipc::~Ipc() {
   // Signal the worker before stopping it so an in-flight recv/reconnect bails
@@ -106,7 +105,7 @@ int Ipc::open(const std::string& socketPath) {
   strncpy(addr.sun_path, socketPath.c_str(), sizeof(addr.sun_path) - 1);
   addr.sun_path[sizeof(addr.sun_path) - 1] = 0;
   if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof addr) == -1) {
-    throw std::runtime_error("Unable to connect to Sway");
+    throw std::runtime_error("Unable to connect to compositor IPC socket");
   }
   return fd.release();
 }
@@ -233,10 +232,11 @@ void Ipc::reconnectEvent() {
           throw std::runtime_error("Unable to re-subscribe ipc event");
         }
       }
-      spdlog::info("Reconnected to sway IPC event socket");
+      spdlog::info("Reconnected to compositor IPC event socket");
+      signal_reconnected.emit();
       return;
     } catch (const std::exception& e) {
-      spdlog::warn("Failed to reconnect to sway IPC ({}), retrying", e.what());
+      spdlog::warn("Failed to reconnect to compositor IPC ({}), retrying", e.what());
     }
   }
 }
@@ -250,7 +250,7 @@ void Ipc::handleEvent() {
       // The Ipc is being torn down; the socket was closed on purpose.
       return;
     }
-    spdlog::warn("Lost sway IPC event connection ({}), reconnecting", e.what());
+    spdlog::warn("Lost compositor IPC event connection ({}), reconnecting", e.what());
     reconnectEvent();
   }
 }
@@ -266,7 +266,7 @@ void Ipc::handleEvents(uint32_t type) {
     if (!running_) {
       return;
     }
-    spdlog::warn("Lost sway IPC event connection ({}), reconnecting", e.what());
+    spdlog::warn("Lost compositor IPC event connection ({}), reconnecting", e.what());
     // The events sent while disconnected are lost: the query below resyncs the module.
     reconnectEvent();
   }

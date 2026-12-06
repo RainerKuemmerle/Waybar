@@ -19,6 +19,7 @@ namespace waybar::modules::sway {
 class Ipc {
  public:
   Ipc();
+  explicit Ipc(std::string socketPath);
   ~Ipc();
 
   struct ipc_response {
@@ -29,6 +30,7 @@ class Ipc {
 
   ::waybar::SafeSignal<const struct ipc_response&> signal_event;
   ::waybar::SafeSignal<const struct ipc_response&> signal_cmd;
+  ::waybar::SafeSignal<> signal_reconnected;
 
   void sendCmd(uint32_t type, const std::string& payload = "");
   void subscribe(const std::string& payload);

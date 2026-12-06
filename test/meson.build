@@ -12,9 +12,11 @@ test_src = files(
     'main.cpp',
     'config.cpp',
     'taskbar_dnd.cpp',
+    'taskbar_ipc.cpp',
     'fit_label.cpp',
     'icon_manager.cpp',
     '../src/config.cpp',
+    '../src/modules/wlr/taskbar_ipc.cpp',
 )
 
 waybar_test = executable(

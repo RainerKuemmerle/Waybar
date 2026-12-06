@@ -13,6 +13,7 @@
 #include <cstring>
 #include <memory>
 #include <sstream>
+#include <unordered_map>
 #include <utility>
 
 #include "gdkmm/general.h"
@@ -262,6 +263,7 @@ void Task::handle_title(const char* title) {
   if (with_icon_ || with_name_) {
     title_lookup_pending_ = true;
   }
+  tbar_->refresh_workspace_assignments();
 }
 
 void Task::set_minimize_hint() {
@@ -318,6 +320,7 @@ void Task::handle_app_id(const char* app_id) {
     spdlog::debug(fmt::format("Task ({}) overwriting app_id '{}' with '{}'", id_, app_id_, app_id));
   }
   app_id_ = app_id;
+  protocol_app_id_ = app_id;
   hide_if_ignored();
   hide_if_duplicate();
   update_duplicates();
@@ -330,6 +333,7 @@ void Task::handle_app_id(const char* app_id) {
     app_id_ = replaced_id;
   }
 
+  tbar_->refresh_workspace_assignments();
   if ((!with_icon_ && !with_name_) || app_id_ == lookup_source_) {
     return;
   }
@@ -802,9 +806,13 @@ Taskbar::Taskbar(const std::string& id, const waybar::Bar& bar, const Json::Valu
   for (auto& t : tasks_) {
     t->handle_app_id(t->app_id().c_str());
   }
+
+  setup_labwc_ipc();
 }
 
 Taskbar::~Taskbar() {
+  ipc_.reset();
+
   if (workspace_manager_) {
     struct wl_display* display = Client::inst()->wl_display;
     ext_workspace_manager_v1_stop(workspace_manager_);
@@ -854,6 +862,7 @@ Taskbar::~Taskbar() {
 }
 
 void Taskbar::update() {
+  resync_ipc();
   update_queued_ = false;
   for (auto& t : tasks_) {
     t->update();
@@ -865,8 +874,14 @@ void Taskbar::update() {
                        return a->app_id() < b->app_id();
                      });
 
-    for (unsigned long i = 0; i < tasks_.size(); i++) {
-      move_button(tasks_[i]->button, i);
+    std::unordered_map<Gtk::Box*, int> group_positions;
+    for (auto& task : tasks_) {
+      if (!task->visible()) {
+        continue;
+      }
+      add_button(task->button);
+      auto* parent = static_cast<Gtk::Box*>(task->button.get_parent());
+      parent->reorder_child(task->button, group_positions[parent]++);
     }
   }
 
@@ -887,8 +902,14 @@ static const struct zwlr_foreign_toplevel_manager_v1_listener toplevel_manager_i
     .finished = tm_handle_finished,
 };
 
-static void workspace_handle_id(void*, struct ext_workspace_handle_v1*, const char*) {}
-static void workspace_handle_name(void*, struct ext_workspace_handle_v1*, const char*) {}
+static void workspace_handle_id(void* data, struct ext_workspace_handle_v1* handle,
+                                const char* id) {
+  static_cast<Taskbar::WorkspaceState*>(data)->taskbar->handle_workspace_id(handle, id);
+}
+static void workspace_handle_name(void* data, struct ext_workspace_handle_v1* handle,
+                                  const char* name) {
+  static_cast<Taskbar::WorkspaceState*>(data)->taskbar->handle_workspace_name(handle, name);
+}
 static void workspace_handle_coordinates(void*, struct ext_workspace_handle_v1*, struct wl_array*) {
 }
 
@@ -1042,6 +1063,9 @@ void Taskbar::handle_workspace_done() {
       });
   current_workspace_ =
       active_workspace == workspaces_.end() ? nullptr : (*active_workspace)->handle;
+  if (active_workspace != workspaces_.end()) {
+    active_workspace_ = (*active_workspace)->name;
+  }
   if (current_workspace_) {
     const auto active_task =
         std::find_if(tasks_.begin(), tasks_.end(), [](const auto& task) { return task->active(); });
@@ -1049,10 +1073,22 @@ void Taskbar::handle_workspace_done() {
       (*active_task)->set_workspace(current_workspace_);
     }
   }
+  refresh_workspace_assignments();
   update_bar_css_classes();
 }
 
 void Taskbar::handle_workspace_finished() { workspace_manager_ = nullptr; }
+
+void Taskbar::handle_workspace_id(struct ext_workspace_handle_v1*, const char*) {}
+
+void Taskbar::handle_workspace_name(struct ext_workspace_handle_v1* handle, const char* name) {
+  const auto workspace =
+      std::find_if(workspaces_.begin(), workspaces_.end(),
+                   [handle](const auto& state) { return state->handle == handle; });
+  if (workspace != workspaces_.end()) {
+    (*workspace)->name = name;
+  }
+}
 
 void Taskbar::handle_workspace_removed(struct ext_workspace_handle_v1* handle) {
   if (current_workspace_ == handle) {
@@ -1075,6 +1111,32 @@ void Taskbar::handle_workspace_removed(struct ext_workspace_handle_v1* handle) {
 }
 
 void Taskbar::add_button(Gtk::Button& bt) {
+  Gtk::Box* target = &box_;
+  if (group_by_workspace_ && !task_workspace_groups_.empty()) {
+    const auto task = std::find_if(tasks_.begin(), tasks_.end(), [&bt](const auto& candidate) {
+      return &candidate->button == &bt;
+    });
+    TaskWorkspaceGroup* group = nullptr;
+    if (task != tasks_.end()) {
+      group = task_workspace_group((*task)->ipc_workspace());
+      if (!group) {
+        group = task_workspace_group(active_workspace_);
+      }
+    }
+    if (!group) {
+      group = &task_workspace_groups_.front();
+    }
+    target = group->box.get();
+    group->box->show();
+  }
+
+  if (bt.get_parent() == target) {
+    return;
+  }
+  if (auto* parent = dynamic_cast<Gtk::Container*>(bt.get_parent())) {
+    parent->remove(bt);
+  }
+
   /* When "homogeneous" is enabled, let every child expand and fill so the buttons
    * divide the available width equally. Otherwise, only let the buttons expand to
    * fill the taskbar when "expand" is enabled and the bar is horizontal (see the
@@ -1083,18 +1145,22 @@ void Taskbar::add_button(Gtk::Button& bt) {
   bool expand = config_["expand"].isBool() && config_["expand"].asBool();
   bool horizontal = bar_.orientation == Gtk::ORIENTATION_HORIZONTAL;
   if (homogeneous) {
-    box_.pack_start(bt, true, true);
+    target->pack_start(bt, true, true);
     bt.set_hexpand(true);
     bt.set_halign(Gtk::ALIGN_FILL);
   } else if (expand && horizontal) {
-    box_.pack_start(bt, true, true);
+    target->pack_start(bt, true, true);
   } else {
-    box_.pack_start(bt, false, false);
+    target->pack_start(bt, false, false);
   }
-  box_.get_style_context()->remove_class("empty");
+  update_workspace_group_classes();
 }
 
-void Taskbar::move_button(Gtk::Button& bt, int pos) { box_.reorder_child(bt, pos); }
+void Taskbar::move_button(Gtk::Button& bt, int pos) {
+  if (auto* parent = dynamic_cast<Gtk::Box*>(bt.get_parent())) {
+    parent->reorder_child(bt, pos);
+  }
+}
 
 bool Taskbar::reorder_task(uint32_t dragged_id, uint32_t destination_id) {
   std::vector<uint32_t> task_ids;
@@ -1108,20 +1174,21 @@ bool Taskbar::reorder_task(uint32_t dragged_id, uint32_t destination_id) {
   auto* dragged = tasks_[positions->first].get();
   auto* destination = tasks_[positions->second].get();
   if (dragged == destination) return true;
-  if (dragged->button.get_parent() != &box_ || destination->button.get_parent() != &box_) {
+  if (dragged->button.get_parent() != destination->button.get_parent()) {
     return false;
   }
 
-  auto position = box_.child_property_position(destination->button).get_value();
-  box_.reorder_child(dragged->button, position);
+  auto* parent = static_cast<Gtk::Box*>(destination->button.get_parent());
+  auto position = parent->child_property_position(destination->button).get_value();
+  parent->reorder_child(dragged->button, position);
   return true;
 }
 
 void Taskbar::remove_button(Gtk::Button& bt) {
-  box_.remove(bt);
-  if (box_.get_children().empty()) {
-    box_.get_style_context()->add_class("empty");
+  if (auto* parent = dynamic_cast<Gtk::Container*>(bt.get_parent())) {
+    parent->remove(bt);
   }
+  update_workspace_group_classes();
 }
 
 void Taskbar::remove_task(uint32_t id) {
@@ -1135,6 +1202,207 @@ void Taskbar::remove_task(uint32_t id) {
 
   tasks_.erase(it);
   update_bar_css_classes();
+}
+
+void Taskbar::setup_labwc_ipc() {
+  group_by_workspace_ =
+      config_["group-by-workspace"].isBool() && config_["group-by-workspace"].asBool();
+  if (!group_by_workspace_) {
+    return;
+  }
+
+  const char* socket_path = std::getenv("LABWC_IPC_SOCK");
+  if (!socket_path || socket_path[0] == '\0') {
+    spdlog::warn(
+        "wlr/taskbar group-by-workspace requires labwc's LABWC_IPC_SOCK; using flat layout");
+    group_by_workspace_ = false;
+    return;
+  }
+
+  try {
+    ipc_ = std::make_unique<waybar::modules::sway::Ipc>(socket_path);
+    ipc_->signal_cmd.connect(sigc::mem_fun(*this, &Taskbar::on_ipc_cmd));
+    ipc_->signal_cmd.set_max_queued_events(1);
+    ipc_->signal_event.connect(sigc::mem_fun(*this, &Taskbar::on_ipc_event));
+    ipc_->signal_event.set_max_queued_events(1);
+    ipc_->signal_reconnected.connect([this] {
+      ipc_resync_pending_ = true;
+      dp.emit();
+    });
+    ipc_->subscribe(R"(["workspace","window"])");
+    ipc_->sendCmd(IPC_GET_WORKSPACES);
+    ipc_->sendCmd(IPC_GET_TREE);
+    ipc_->setWorker([this] {
+      try {
+        ipc_->handleEvent();
+      } catch (const std::exception& e) {
+        spdlog::error("Taskbar labwc IPC: {}", e.what());
+      }
+    });
+    box_.get_style_context()->add_class("grouped");
+  } catch (const std::exception& e) {
+    spdlog::warn("wlr/taskbar cannot enable workspace grouping: {}; using flat layout", e.what());
+    ipc_.reset();
+    group_by_workspace_ = false;
+  }
+}
+
+void Taskbar::on_ipc_cmd(const waybar::modules::sway::Ipc::ipc_response& response) {
+  try {
+    const auto payload = ipc_parser_.parse(response.payload);
+    if (response.type == IPC_GET_WORKSPACES) {
+      const auto focused = ipc::parse_focused_workspace(payload);
+      if (!focused.empty()) {
+        active_workspace_ = focused;
+      }
+      refresh_workspace_assignments();
+    } else if (response.type == IPC_GET_TREE) {
+      ipc_tree_ = ipc::parse_tree(payload);
+      sync_workspace_groups();
+      refresh_workspace_assignments();
+    }
+  } catch (const std::exception& e) {
+    spdlog::error("Taskbar labwc IPC response: {}", e.what());
+  }
+}
+
+void Taskbar::on_ipc_event(const waybar::modules::sway::Ipc::ipc_response&) {
+  ipc_resync_pending_ = true;
+  dp.emit();
+}
+
+void Taskbar::resync_ipc() {
+  if (!ipc_resync_pending_ || !ipc_) {
+    return;
+  }
+  ipc_resync_pending_ = false;
+  try {
+    ipc_->sendCmd(IPC_GET_WORKSPACES);
+    ipc_->sendCmd(IPC_GET_TREE);
+  } catch (const std::exception& e) {
+    spdlog::error("Taskbar labwc IPC resync: {}", e.what());
+    ipc_resync_pending_ = true;
+  }
+}
+
+void Taskbar::sync_workspace_groups() {
+  std::vector<std::string> names;
+  names.reserve(ipc_tree_.workspaces.size() + 1);
+  std::transform(ipc_tree_.workspaces.begin(), ipc_tree_.workspaces.end(),
+                 std::back_inserter(names), [](const auto& workspace) { return workspace.name; });
+  if (!active_workspace_.empty() &&
+      std::find(names.begin(), names.end(), active_workspace_) == names.end()) {
+    names.push_back(active_workspace_);
+  }
+
+  if (names.empty()) {
+    return;
+  }
+  if (names.size() == task_workspace_groups_.size() &&
+      std::ranges::equal(names, task_workspace_groups_, {}, {},
+                         [](const auto& group) { return group.name; })) {
+    update_workspace_group_classes();
+    return;
+  }
+
+  for (auto& task : tasks_) {
+    if (auto* parent = dynamic_cast<Gtk::Container*>(task->button.get_parent())) {
+      parent->remove(task->button);
+    }
+  }
+  task_workspace_groups_.clear();
+
+  for (std::size_t index = 0; index < names.size(); ++index) {
+    TaskWorkspaceGroup group{names[index], std::make_unique<Gtk::Box>(bar_.orientation, 0)};
+    group.box->set_name("taskbar-workspace");
+    group.box->get_style_context()->add_class("workspace-group");
+    group.box->get_style_context()->add_class(fmt::format("workspace-{}", index + 1));
+    if (config_["homogeneous"].asBool()) {
+      group.box->set_homogeneous(true);
+      group.box->set_hexpand(true);
+      group.box->set_halign(Gtk::ALIGN_FILL);
+    }
+    box_.pack_start(*group.box, false, false);
+    group.box->hide();
+    task_workspace_groups_.push_back(std::move(group));
+  }
+
+  for (auto& task : tasks_) {
+    if (task->visible()) {
+      add_button(task->button);
+    }
+  }
+  update_workspace_group_classes();
+}
+
+Taskbar::TaskWorkspaceGroup* Taskbar::task_workspace_group(const std::string& name) {
+  const auto group =
+      std::find_if(task_workspace_groups_.begin(), task_workspace_groups_.end(),
+                   [&name](const auto& candidate) { return candidate.name == name; });
+  return group == task_workspace_groups_.end() ? nullptr : &*group;
+}
+
+struct ext_workspace_handle_v1* Taskbar::workspace_handle(const std::string& name) const {
+  const auto workspace = std::find_if(workspaces_.begin(), workspaces_.end(),
+                                      [&name](const auto& state) { return state->name == name; });
+  return workspace == workspaces_.end() ? nullptr : (*workspace)->handle;
+}
+
+void Taskbar::refresh_workspace_assignments() {
+  if (!group_by_workspace_) {
+    return;
+  }
+
+  std::vector<ipc::TaskIdentity> identities;
+  identities.reserve(tasks_.size());
+  std::transform(
+      tasks_.begin(), tasks_.end(), std::back_inserter(identities),
+      [](const auto& task) { return ipc::TaskIdentity{task->protocol_app_id(), task->title()}; });
+  const auto matches = ipc::match_tasks(identities, ipc_tree_.windows);
+
+  for (std::size_t index = 0; index < tasks_.size(); ++index) {
+    auto& task = tasks_[index];
+    std::string workspace = active_workspace_;
+    if (matches[index]) {
+      workspace = ipc_tree_.windows[*matches[index]].workspace;
+    }
+    if (workspace.empty()) {
+      workspace = active_workspace_;
+    }
+    task->set_ipc_workspace(workspace);
+    task->set_workspace(workspace_handle(workspace));
+    if (task->visible()) {
+      add_button(task->button);
+    }
+  }
+  update_bar_css_classes();
+  update_workspace_group_classes();
+}
+
+void Taskbar::update_workspace_group_classes() {
+  const bool grouped = group_by_workspace_ && !task_workspace_groups_.empty();
+  if (grouped) {
+    for (auto& group : task_workspace_groups_) {
+      auto style = group.box->get_style_context();
+      const bool empty = group.box->get_children().empty();
+      empty ? style->add_class("empty") : style->remove_class("empty");
+      group.name == active_workspace_ ? style->add_class("active") : style->remove_class("active");
+      empty ? group.box->hide() : group.box->show();
+    }
+  } else {
+    box_.get_style_context()->remove_class("workspace-group-empty");
+  }
+
+  has_visible_buttons() ? box_.get_style_context()->remove_class("empty")
+                        : box_.get_style_context()->add_class("empty");
+}
+
+bool Taskbar::has_visible_buttons() const {
+  if (!group_by_workspace_ || task_workspace_groups_.empty()) {
+    return !box_.get_children().empty();
+  }
+  return std::ranges::any_of(task_workspace_groups_,
+                             [](const auto& group) { return !group.box->get_children().empty(); });
 }
 
 void Taskbar::assign_current_workspace(Task& task) {
