@@ -40,8 +40,6 @@ class Ipc {
   void setWorker(std::function<void()>&& func);
 
  protected:
-  static inline const std::string ipc_magic_ = "i3-ipc";
-  static inline const size_t ipc_header_size_ = ipc_magic_.size() + 8;
   // Keeps a steady stream of events from postponing the query of handleEvents() forever
   static constexpr size_t max_events_per_query_ = 1000;
 
@@ -56,6 +54,8 @@ class Ipc {
   void reconnectEvent();
 
   std::string socketPath_;
+  std::string ipc_magic_;
+  size_t ipc_header_size_;
   std::vector<std::string> subscribed_events_;
   std::atomic<bool> running_{true};
 

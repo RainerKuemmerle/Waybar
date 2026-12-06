@@ -14,9 +14,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
+#include <json/json.h>
 
 #include "modules/sway/ipc/ipc.hpp"
 
@@ -45,7 +47,11 @@ void sendAll(int fd, const char* data, size_t size, const char* what) {
 Ipc::Ipc() : Ipc(getSocketPath()) {}
 
 Ipc::Ipc(std::string socketPath)
-    : socketPath_(std::move(socketPath)), fd_(open(socketPath_)), fd_event_(open(socketPath_)) {}
+    : socketPath_(std::move(socketPath)),
+      ipc_magic_(socketPath_.find("labwc-ipc") != std::string::npos ? "labwc-ipc" : "i3-ipc"),
+      ipc_header_size_(ipc_magic_.size() + 8),
+      fd_(open(socketPath_)),
+      fd_event_(open(socketPath_)) {}
 
 Ipc::~Ipc() {
   // Signal the worker before stopping it so an in-flight recv/reconnect bails
@@ -205,7 +211,12 @@ void Ipc::subscribe(const std::string& payload) {
     signal_event.emit(res);
     res = Ipc::recv(fd_event_);
   }
-  if (res.payload != "{\"success\": true}") {
+  Json::CharReaderBuilder builder;
+  Json::Value result;
+  std::string parse_error;
+  std::istringstream response(res.payload);
+  if (!Json::parseFromStream(builder, response, &result, &parse_error) ||
+      !result.isObject() || !result.isMember("success") || !result["success"].asBool()) {
     throw std::runtime_error("Unable to subscribe ipc event");
   }
   // Remember the subscription so we can replay it if we have to reconnect.
@@ -228,7 +239,13 @@ void Ipc::reconnectEvent() {
       fd_event_.reset(open(socketPath_));
       for (const auto& payload : subscribed_events_) {
         const auto res = Ipc::send(fd_event_, IPC_SUBSCRIBE, payload);
-        if (res.payload != "{\"success\": true}") {
+        Json::CharReaderBuilder builder;
+        Json::Value result;
+        std::string parse_error;
+        std::istringstream response(res.payload);
+        if (!Json::parseFromStream(builder, response, &result, &parse_error) ||
+            !result.isObject() || !result.isMember("success") ||
+            !result["success"].asBool()) {
           throw std::runtime_error("Unable to re-subscribe ipc event");
         }
       }
