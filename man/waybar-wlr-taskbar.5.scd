@@ -23,8 +23,9 @@ Addressed by *wlr/taskbar*
 	default: false ++
 	When true under labwc, task buttons are arranged in separate CSS-styleable
 	boxes in the workspace order reported by labwc IPC. This requires
-	*LABWC_IPC_SOCK*. If the socket is unavailable, the taskbar falls back to
-	its normal flat layout. No workspace label is rendered. App-ID sorting
+	*LABWC_IPC_SOCK*, and *ext-workspace-v1* to mark the active workspace. If the
+	socket is unavailable, the taskbar falls back to its normal flat layout. No
+	workspace label is rendered. App-ID sorting
 	applies within each workspace, and drag-and-drop reordering is limited to
 	tasks in the same workspace.
 
@@ -232,15 +233,14 @@ and fullscreen classes are set if any non-minimized application known to belong
 to the active workspace has that state.
 
 Workspace membership is learned from labwc IPC when *group-by-workspace* is
-enabled and *ext-workspace-v1* is available. Without this mode, membership is
-learned when an application is activated and requires the compositor to support
+enabled, and matched to *ext-workspace-v1* workspaces by name. Without this mode,
+membership is learned when an application is activated and requires the compositor to support
 *ext-workspace-v1*. Before an application has been activated during the current
 Waybar session, its workspace may be unknown. On compositors without
 *ext-workspace-v1*, these classes fall back to the active application's state.
 
-IPC-to-toplevel matching uses app ID and title because these protocols do not
-share a stable window identifier. A window that cannot be matched is placed in
-the active workspace group. Sticky windows remain in their recorded workspace.
+A window not known to labwc IPC is placed in the active workspace group. Windows shown on all workspaces are always in the
+active workspace group, since labwc moves them along on workspace switches.
 
 For example:
 

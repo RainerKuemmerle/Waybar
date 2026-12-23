@@ -9,6 +9,7 @@
 #include <gtkmm/label.h>
 #include <wayland-client.h>
 
+#include <future>
 #include <map>
 #include <memory>
 #include <ranges>
@@ -92,7 +93,6 @@ class Task {
   std::string name_;
   std::string title_;
   std::string app_id_;
-  std::string protocol_app_id_;
   std::string ipc_workspace_;
   uint32_t state_ = 0;
   struct ext_workspace_handle_v1* workspace_ = nullptr;
@@ -116,9 +116,10 @@ class Task {
  public:
   /* Getter functions */
   uint32_t id() const { return id_; }
+  // The Wayland object id of the toplevel handle, also known to the compositor
+  uint32_t handle_id() const { return wl_proxy_get_id(reinterpret_cast<wl_proxy*>(handle_)); }
   std::string title() const { return title_; }
   std::string app_id() const { return app_id_; }
-  std::string protocol_app_id() const { return protocol_app_id_; }
   uint32_t state() const { return state_; }
   bool maximized() const { return state_ & MAXIMIZED; }
   bool minimized() const { return state_ & MINIMIZED; }
@@ -127,7 +128,7 @@ class Task {
   bool visible() const { return button_visible_; }
   struct ext_workspace_handle_v1* workspace() const { return workspace_; }
   void set_workspace(struct ext_workspace_handle_v1* workspace) { workspace_ = workspace; }
-  std::string ipc_workspace() const { return ipc_workspace_; }
+  const std::string& ipc_workspace() const { return ipc_workspace_; }
   void set_ipc_workspace(std::string workspace) { ipc_workspace_ = std::move(workspace); }
 
  public:
@@ -191,7 +192,9 @@ class Taskbar : public waybar::AModule {
  private:
   const waybar::Bar& bar_;
   Gtk::Box box_;
+  // Used when tasks_ are destroyed: must be declared before them
   std::vector<TaskWorkspaceGroup> task_workspace_groups_;
+  std::string active_workspace_;
   std::vector<TaskPtr> tasks_;
 
   IconLoader icon_loader_;
@@ -208,9 +211,8 @@ class Taskbar : public waybar::AModule {
   std::unique_ptr<waybar::modules::sway::Ipc> ipc_;
   waybar::util::JsonParser ipc_parser_;
   ipc::Tree ipc_tree_;
-  std::string active_workspace_;
-  bool group_by_workspace_ = false;
-  bool ipc_resync_pending_ = false;
+  std::future<void> ipc_query_;
+  std::vector<std::string> workspace_names_;
 
  public:
   /* Callbacks for global registration */
@@ -227,11 +229,9 @@ class Taskbar : public waybar::AModule {
   void handle_workspace_done();
   void handle_workspace_finished();
   void handle_workspace_removed(struct ext_workspace_handle_v1*);
-  void handle_workspace_id(struct ext_workspace_handle_v1*, const char*);
-  void handle_workspace_name(struct ext_workspace_handle_v1*, const char*);
 
  public:
-  void add_button(Gtk::Button&);
+  void add_button(Task&);
   void move_button(Gtk::Button&, int);
   bool reorder_task(uint32_t dragged_id, uint32_t destination_id);
   void remove_button(Gtk::Button&);
@@ -256,13 +256,9 @@ class Taskbar : public waybar::AModule {
   void set_bar_css_class(const std::string&, bool);
   void setup_labwc_ipc();
   void on_ipc_cmd(const waybar::modules::sway::Ipc::ipc_response&);
-  void on_ipc_event(const waybar::modules::sway::Ipc::ipc_response&);
-  void resync_ipc();
   void sync_workspace_groups();
   TaskWorkspaceGroup* task_workspace_group(const std::string&);
-  struct ext_workspace_handle_v1* workspace_handle(const std::string&) const;
-  void update_workspace_group_classes();
-  bool has_visible_buttons() const;
+  void update_empty_css_classes();
 };
 
 } /* namespace waybar::modules::wlr */

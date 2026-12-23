@@ -19,7 +19,8 @@ namespace waybar::modules::sway {
 class Ipc {
  public:
   Ipc();
-  explicit Ipc(std::string socketPath);
+  // For compositors speaking the i3 IPC framing under another magic string
+  Ipc(const std::string& socketPath, const std::string& magic);
   ~Ipc();
 
   struct ipc_response {
@@ -30,7 +31,6 @@ class Ipc {
 
   ::waybar::SafeSignal<const struct ipc_response&> signal_event;
   ::waybar::SafeSignal<const struct ipc_response&> signal_cmd;
-  ::waybar::SafeSignal<> signal_reconnected;
 
   void sendCmd(uint32_t type, const std::string& payload = "");
   void subscribe(const std::string& payload);
@@ -54,8 +54,8 @@ class Ipc {
   void reconnectEvent();
 
   std::string socketPath_;
-  std::string ipc_magic_;
-  size_t ipc_header_size_;
+  const std::string ipc_magic_;
+  const size_t ipc_header_size_;
   std::vector<std::string> subscribed_events_;
   std::atomic<bool> running_{true};
 

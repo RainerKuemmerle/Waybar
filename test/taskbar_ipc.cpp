@@ -4,7 +4,6 @@
 #include <catch2/catch.hpp>
 #endif
 
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -12,103 +11,54 @@
 
 namespace taskbar_ipc = waybar::modules::wlr::ipc;
 
-TEST_CASE("taskbar IPC tree preserves workspace order and window workspace") {
-  Json::Value root;
-  auto& output = root["nodes"].append(Json::Value(Json::objectValue));
-  output["name"] = "DP-1";
-  auto& first = output["nodes"].append(Json::Value(Json::objectValue));
-  first["name"] = "one";
-  first["type"] = "workspace";
-  auto& second = output["nodes"].append(Json::Value(Json::objectValue));
-  second["name"] = "two";
-  second["type"] = "workspace";
-  auto& window = first["floating_nodes"].append(Json::Value(Json::objectValue));
-  window["id"] = 42;
-  window["app_id"] = "org.example.App";
-  window["name"] = "Window";
-  window["workspace"] = "two";
-  window["sticky"] = true;
+namespace {
 
-  const auto tree = taskbar_ipc::parse_tree(root);
-
-  REQUIRE(tree.workspaces.size() == 2);
-  REQUIRE(tree.workspaces[0].name == "one");
-  REQUIRE(tree.workspaces[1].name == "two");
-  REQUIRE(tree.windows.size() == 1);
-  REQUIRE(tree.windows[0].workspace == "two");
-  REQUIRE(tree.windows[0].sticky);
+void add_handle(Json::Value& window, int pid, Json::UInt id) {
+  Json::Value handle;
+  handle["pid"] = pid;
+  handle["id"] = id;
+  window["handles"].append(handle);
 }
 
-TEST_CASE("taskbar IPC tree de-duplicates repeated output window nodes") {
+}  // namespace
+
+TEST_CASE("taskbar IPC tree maps own toplevel handles to workspaces") {
   Json::Value root;
-  for (const auto& output_name : {"DP-1", "HDMI-A-1"}) {
-    auto& output = root["nodes"].append(Json::Value(Json::objectValue));
-    output["name"] = output_name;
-    auto& workspace = output["nodes"].append(Json::Value(Json::objectValue));
-    workspace["name"] = "one";
-    workspace["type"] = "workspace";
-    auto& window = workspace["floating_nodes"].append(Json::Value(Json::objectValue));
-    window["id"] = 7;
-    window["identifier"] = "org.example.App";
-    window["name"] = "Window";
-    window["workspace"] = "one";
+  // Every output repeats all workspaces and windows
+  for (int output = 0; output < 2; ++output) {
+    auto& workspaces = root["nodes"][output]["nodes"];
+    workspaces[0]["name"] = "one";
+    workspaces[1]["name"] = "two";
+    // Same title, and one handle for each of two bars
+    auto& first = workspaces[0]["floating_nodes"][0];
+    first["name"] = "Same title";
+    add_handle(first, 100, 0xff000001);
+    add_handle(first, 100, 0xff000005);
+    auto& second = workspaces[1]["floating_nodes"][0];
+    second["name"] = "Same title";
+    add_handle(second, 100, 0xff000002);
+    // Ids are per client: another process may use the same one
+    add_handle(second, 200, 0xff000001);
   }
 
-  const auto tree = taskbar_ipc::parse_tree(root);
+  const auto tree = taskbar_ipc::parse_tree(root, 100);
+
+  REQUIRE(tree.workspaces == std::vector<std::string>{"one", "two"});
+  REQUIRE(tree.windows.size() == 3);
+  REQUIRE(tree.windows.at(0xff000001) == "one");
+  REQUIRE(tree.windows.at(0xff000005) == "one");
+  REQUIRE(tree.windows.at(0xff000002) == "two");
+}
+
+TEST_CASE("taskbar IPC tree accepts windows without handles") {
+  Json::Value root;
+  auto& workspace = root["nodes"][0]["nodes"][0];
+  workspace["name"] = "one";
+  workspace["floating_nodes"][0]["handles"] = Json::Value(Json::arrayValue);
+  workspace["floating_nodes"][1]["name"] = "none";
+
+  const auto tree = taskbar_ipc::parse_tree(root, 100);
 
   REQUIRE(tree.workspaces.size() == 1);
-  REQUIRE(tree.windows.size() == 1);
-  REQUIRE(tree.windows[0].app_id == "org.example.App");
-}
-
-TEST_CASE("taskbar IPC matching consumes duplicate windows in IPC order") {
-  const std::vector<taskbar_ipc::TaskIdentity> tasks{
-      {"org.example.App", "Same title"},
-      {"org.example.App", "Same title"},
-      {"org.example.Other", "Different title"},
-  };
-  const std::vector<taskbar_ipc::Window> windows{
-      {10, "org.example.App", "Same title", "one", false},
-      {20, "org.example.App", "Same title", "two", false},
-      {30, "org.example.Other", "Different title", "three", false},
-  };
-
-  const auto matches = taskbar_ipc::match_tasks(tasks, windows);
-
-  REQUIRE(matches == std::vector<std::optional<std::size_t>>{0, 1, 2});
-}
-
-TEST_CASE("taskbar IPC matching prefers complete identity over app id alone") {
-  const std::vector<taskbar_ipc::TaskIdentity> tasks{{"org.example.App", "Wanted"}};
-  const std::vector<taskbar_ipc::Window> windows{
-      {10, "org.example.App", "Other", "one", false},
-      {20, "org.example.App", "Wanted", "two", false},
-  };
-
-  const auto matches = taskbar_ipc::match_tasks(tasks, windows);
-
-  REQUIRE(matches == std::vector<std::optional<std::size_t>>{1});
-}
-
-TEST_CASE("taskbar IPC matching does not cross known app ids on title alone") {
-  const std::vector<taskbar_ipc::TaskIdentity> tasks{{"org.example.One", "Same title"}};
-  const std::vector<taskbar_ipc::Window> windows{
-      {10, "org.example.Two", "Same title", "one", false},
-  };
-
-  const auto matches = taskbar_ipc::match_tasks(tasks, windows);
-
-  REQUIRE_FALSE(matches[0]);
-}
-
-TEST_CASE("taskbar IPC workspace list reports the focused workspace") {
-  Json::Value workspaces;
-  auto& first = workspaces.append(Json::Value(Json::objectValue));
-  first["name"] = "one";
-  first["focused"] = false;
-  auto& second = workspaces.append(Json::Value(Json::objectValue));
-  second["name"] = "two";
-  second["focused"] = true;
-
-  REQUIRE(taskbar_ipc::parse_focused_workspace(workspaces) == "two");
+  REQUIRE(tree.windows.empty());
 }

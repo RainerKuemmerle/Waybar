@@ -1,40 +1,22 @@
 #pragma once
 
 #include <json/json.h>
+#include <sys/types.h>
 
-#include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace waybar::modules::wlr::ipc {
 
-struct Window {
-  std::int64_t id;
-  std::string app_id;
-  std::string title;
-  std::string workspace;
-  bool sticky;
-};
-
-struct Workspace {
-  std::string name;
-};
-
 struct Tree {
-  std::vector<Workspace> workspaces;
-  std::vector<Window> windows;
+  std::vector<std::string> workspaces;
+  // Workspace name by the Wayland object id of the toplevel handle
+  std::unordered_map<std::uint32_t, std::string> windows;
 };
 
-struct TaskIdentity {
-  std::string app_id;
-  std::string title;
-};
-
-Tree parse_tree(const Json::Value& root);
-std::string parse_focused_workspace(const Json::Value& workspaces);
-std::vector<std::optional<std::size_t>> match_tasks(const std::vector<TaskIdentity>& tasks,
-                                                    const std::vector<Window>& windows);
+// Only considers toplevel handles owned by the process pid
+Tree parse_tree(const Json::Value& root, pid_t pid);
 
 }  // namespace waybar::modules::wlr::ipc
